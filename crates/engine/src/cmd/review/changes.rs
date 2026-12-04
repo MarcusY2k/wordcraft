@@ -317,8 +317,14 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
-            if trailing {
-                remove_trailing_para(s, st, &path)?;
+            if trailing && remove_trailing_para(s, st, &path)? {
+                // Selection ends in the removed paragraph go to the end of the one before it;
+                // clamping later would keep their offsets in that paragraph's text (#8500).
+                for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+                    if end.story == st && end.path == path {
+                        *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+                    }
+                }
             }
             if let Some(prefix_len) = prefix_len {
                 remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
