@@ -1,7 +1,7 @@
 use craft::host::{PickId, Picked};
 use craft::platform::open::{DroppedFile, Intake};
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::{DialogId, DialogResult, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
 use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
@@ -151,7 +151,7 @@ impl WordApp {
             dialog = dialog.reason(reason);
         }
         // PLAN: assumed `WordApp::dialog_host: DialogHost`, the shown window's
-        let id = self.dialog_host.open(dialog);
+        let id = self.dialog_host.open(HostedUnsavedChangesDialog::new(dialog));
         if let Some(closing) = self.closing.as_mut() {
             closing.prompt = Some(id);
             closing.window = self.windows.shown();
@@ -246,7 +246,7 @@ impl WordApp {
         let ctx = self.ctx.clone().unwrap_or_default();
         if let Some(host) = self.window_dialog_host_mut(window) {
             host.cancel_by_id(&ctx, id);
-            let _ = host.take_by_id::<UnsavedChangesDialog>(id);
+            let _ = host.take_by_id::<HostedUnsavedChangesDialog>(id);
         }
     }
 
@@ -262,7 +262,7 @@ impl WordApp {
     /// from `logic`.
     pub(crate) fn pump_close_prompt(&mut self) {
         let Some((window, id)) = self.closing.as_ref().and_then(|c| c.prompt.map(|id| (c.window, id))) else { return };
-        let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<UnsavedChangesDialog>(id)) else { return };
+        let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<HostedUnsavedChangesDialog>(id)) else { return };
         if let Some(ctx) = self.ctx.as_ref() {
             crate::dialogs::chrome::forget_nudge(ctx, id);
         }
@@ -662,7 +662,8 @@ impl WordApp {
     }
 
     /// Why AutoSave can't cover the document, or `None` when it can: it writes only a file the
-    /// user saved to in this session, in a format that keeps everything, and never in the browser
+    /// user saved to in this session or explicitly enabled after opening it from disk. The format
+    /// must keep everything, and AutoSave never writes in the browser
     /// (a page can't write to the user's files; saving there is a download, #176).
     pub fn autosave_block(&self) -> Option<AutoSaveBlock> {
         if self.browser_saves() {
@@ -673,7 +674,8 @@ impl WordApp {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
         }
-        if !self.saved_here() {
+        let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
+        if !self.saved_here() && !opened_and_enabled {
             return Some(AutoSaveBlock::NotSavedHere);
         }
         None
@@ -681,7 +683,7 @@ impl WordApp {
 
     /// Whether AutoSave covers the document: it is on and nothing blocks it ([`Self::autosave_block`]).
     pub fn autosaves(&self) -> bool {
-        self.autosave && self.autosave_block().is_none()
+        self.autosave && self.autosave_choice != Some(false) && self.autosave_block().is_none()
     }
 
     /// What the AutoSave switch can't lift: [`Self::autosave_block`], less a file read from disk
@@ -701,15 +703,10 @@ impl WordApp {
             Some(Value::Bool(on)) => *on,
             Some(_) => return Err("`value` must be true or false".into()),
         };
-        if on && self.autosave_block().is_some() {
-            if let Some(block) = self.autosave_switch_block() {
-                return Err(block.reason());
-            }
-            self.autosave_path = self.session.path.clone();
+        if on && let Some(block) = self.autosave_switch_block() {
+            return Err(block.reason());
         }
-        if !on {
-            self.autosave_path = None;
-        }
+        self.autosave_choice = Some(on);
         self.autosave = on;
         self.session.autosave = on;
         Ok(json!({"value": on}))
@@ -723,6 +720,7 @@ impl WordApp {
             if let Err(e) = self.session.run("file.save", &json!({})) {
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
+                self.autosave_choice = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
             }
         }
