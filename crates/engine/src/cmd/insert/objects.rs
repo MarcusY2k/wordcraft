@@ -23,6 +23,11 @@ fn insert_block_at_caret(s: &mut Session, block: Block) -> Result<Path, CmdError
     Ok(insert_at)
 }
 
+/// Most rows an inserted table has. The table model holds more, but an inserted table starts
+/// small: the command that inserts one clamps to this, so the others read it rather than
+/// repeating the number.
+pub const MAX_TABLE_ROWS: usize = 1_000;
+
 /// The width a new table's columns share, as in Word (#6303): the text width of the section the
 /// caret is in, or in a section set in columns, the width of the caret's column. Headers,
 /// footers and notes take their section's text width.
@@ -56,7 +61,7 @@ fn table_width_at_caret(s: &mut Session) -> f32 {
 }
 
 pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
-    let rows = p::u64(v, "rows").unwrap_or(2).clamp(1, 1000) as usize;
+    let rows = p::u64(v, "rows").unwrap_or(2).clamp(1, MAX_TABLE_ROWS as u64) as usize;
     let cols = p::u64(v, "cols").unwrap_or(2).clamp(1, 63) as usize;
     let style = match p::str(v, "style") {
         Some(st) => Some(s.doc.styles.find(st).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no table style `{st}`")))?),
@@ -65,6 +70,8 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     // Like Word, a table inserted in a right-to-left paragraph is a right-to-left table (#2634):
     // its first cell stands at the right, so Tab, which follows reading order, moves leftwards.
     let bidi = s.doc.para_at(&s.sel.focus).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi);
+    // Read before the selection goes, so a table replacing text takes that text's language (#6013).
+    let typing = s.typing_props();
     // The table replaces the selection: sized for where it goes once the selection is deleted, as
     // a selection across a section break leaves one section's properties.
     delete_selection(s)?;
@@ -78,12 +85,34 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     if bidi {
         t.props.bidi_visual = true;
     }
+    cells_in_language(&mut t, &typing);
     let story = s.sel.focus.story;
     let path = insert_block_at_caret(s, Block::Table(t))?;
     let mut first = path.0.clone();
     first.extend([0, 0, 0]);
     s.sel = Selection::caret(Pos { story, path: Path(first), off: 0 });
     Ok(json!({"table": path.0}))
+}
+
+/// Like Word, a new table is in the language of the text it is inserted in (#6013): each cell's
+/// paragraph mark takes `at`'s languages and Do not check spelling, so what is typed in the cells
+/// is proofed in that language rather than the document's default. Unset ones stay unset.
+fn cells_in_language(t: &mut Table, at: &CharProps) {
+    for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+        for b in &mut cell.blocks {
+            if let Block::Para(p) = std::sync::Arc::make_mut(b) {
+                let mark = &mut p.mark;
+                for (to, from) in [(&mut mark.lang, &at.lang), (&mut mark.lang_ea, &at.lang_ea), (&mut mark.lang_bidi, &at.lang_bidi)] {
+                    if from.is_some() {
+                        to.clone_from(from);
+                    }
+                }
+                if at.no_proof.is_some() {
+                    mark.no_proof = at.no_proof;
+                }
+            }
+        }
+    }
 }
 
 /// Minimal base64 (standard alphabet, padding optional, whitespace ignored).
@@ -158,9 +187,9 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
             None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, WMF, EMF)".into())),
         },
     };
+    // Fitted to the room where it goes: the table cell, the column, its own section (#5428).
+    let max_w = s.room_at(&s.sel.ordered().0);
     let key = s.doc.add_media(bytes, ext);
-    // Fitted to the text width.
-    let max_w = s.doc.sections().first().map(|(_, sp)| sp.text_width()).unwrap_or(468.0);
     let (mut w, mut h) = (natural_w, natural_h);
     if let Some(want) = width {
         // At most 22 inches, as for icons: a huge width made the height of a tall picture infinite.
